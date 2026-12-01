@@ -13,6 +13,7 @@ import numpy as np
 from .. import nearfar
 from ..court import Court
 from .align import aligned
+from .ball_choice import choose
 from .boxes import _pitch
 
 
@@ -65,27 +66,16 @@ def ball_grid(path: str, ball_video: str, player_video: str, cal, offset: float,
     return xy, sig, got
 
 
-def choose(per_cam: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
-    """One ball per grid frame and the camera it came from (1, 2; 0 = none): a detection beats a prediction, then the
-    nearer camera (smaller sigma). Never the mean: an airborne ball's two ground points are on neither camera's ray."""
-    n = len(next(iter(per_cam.values()))[0])
-    xy, cam, best = np.full((n, 2), np.nan), np.zeros(n, int), np.full(n, np.inf)
-    for c, (p, s, d) in per_cam.items():
-        score = np.where(d, s, s + 1e6)
-        win = np.isfinite(score) & np.isfinite(p).all(1) & (score < best)
-        xy[win], cam[win], best[win] = p[win], int(c.removeprefix("cam")), score[win]
-    return xy, cam
-
-
 def ball_track(csvs: dict[str, str], ball_videos: dict[str, str], player_videos: dict[str, str], cals: dict,
                offsets: dict[str, tuple[float, float]], start: float, rate: float, n: int, alignment: dict | None,
                court: Court = Court()) -> tuple[np.ndarray, np.ndarray, dict]:
-    """ball_grid for every camera with a CSV, then choose. Returns xy, cam and a record for summary.json."""
+    """ball_grid for every camera with a CSV, then choose (ball_choice.py: one smooth path over the whole run, not a
+    per-frame pick). Returns xy, cam and a record for summary.json."""
     coef = (alignment or {}).get("coef") or {}
     bv = {cam: ball_videos.get(cam) or player_videos[cam] for cam in csvs}
     per = {cam: ball_grid(path, bv[cam], player_videos[cam], cals[cam], *offsets.get(cam, (0.0, 0.0)), start, rate, n,
                           coef.get(cam), court) for cam, path in csvs.items()}
-    xy, cam = choose(per)
+    xy, cam = choose(per, rate, court.length, court.width)
     gap = None                                   # the two cameras' ground points where both detected the ball
     if len(per) == 2:
         (pa, _, da), (pb, _, db) = per.values()

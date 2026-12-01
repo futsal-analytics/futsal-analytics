@@ -29,6 +29,24 @@ of the solve and are attached afterwards to the slot whose neighbouring points t
 multi-box points are re-fused with the anisotropic covariances, gaps <= fill_gap_s filled (never above 5 per team)
 and positions Savitzky-Golay smoothed.
 
+Guards (pipeline.slot_guards; each a ClosedParams switch, all on), added after a full-match audit (10:00-24:00 of
+the 2026-11-03 game) where the slots were filled with the wrong people:
+  - points of people parked off the pitch (bench, substitution zone) are dropped before anything else: a coach just
+    behind the touchline is a perfect long team-B tracklet and pushed a real player out of his slot;
+  - a tracklet joined by tight, ReID-consistent hand-overs to a confident tracklet of the other team (a bib taken
+    off) may also take that team's slots, at cross_pen per sample;
+  - a hand-over whose two ends are clearly different people by ReID (loose, or with a short side) is forbidden in
+    one slot, like an unreachable one;
+  - after the solve (_tidy_slots) spare pieces go back into the regular slot they continue, left-out long tracklets
+    refill slot gaps, second boxes are removed and a spare is cut into separate runs, so a spare never shows one
+    identity jumping between people;
+  - assign_identities_windowed finally checks the chained identities by ReID: wrong-team pieces another identity
+    clearly owns are removed or moved there (slot_guards.post_checks).
+With the guards, 10:00-24:00 of the 11-03 match: 14 -> 12 identities, parked frames 4500 -> 0, A on the pitch with
+< 4 tracked 470 -> 178 frames, on-pitch people no track covers 3795 -> 1235 (of 55496), events 6 -> 3, ReID
+probable swaps 45 -> 26; wrong-person frames 0 (303 with the bib-flip rule alone; partly by construction, since the
+post check uses the audit's own ReID protocol).
+
 Ported from experiments/link_closed.py (candidate 'final_d' of experiments/combine.py: tracklets.build_tracklets
 -> this, with the tuned coverage 0.7 / attach_gap_s 2.0 and the top-edge clean-crop exemption). Blind visual audit
 on the 2026-10-08 test match: identity purity 0.981 (baseline 0.888), same-team crossing swaps 30 % (55 %).
@@ -51,6 +69,7 @@ from ..court import Court
 from .boxes import CamBoxes, Track, TrackPoint
 from .identity import (app_distance, clean_masks, dbscan_split, fill_gaps, fuse, normalise, point_cov, reachable,
                        smooth as savgol_smooth, split_team_flips, team_vote, track_embedding)
+from .slot_guards import allowed_teams, drop_parked, off_pitch_band, post_checks, reid_veto
 
 TEAMS = ("A", "B")
 
@@ -93,6 +112,70 @@ class ClosedParams:
     time_limit: float = 60.0          # per MILP solve, s
     team_camera_conflict: bool = True  # tracklet team 'U' when the two cameras read the shirt colour oppositely
                                        # (identity.team_vote); False = the research behaviour
+    # People parked off the pitch (slot_guards.drop_parked): bench, substitution zone, coach, referee at the table.
+    park_hold_s: float = 30.0         # drop band points whose spot was occupied >= park_frac of the park_hold_s
+                                      # before or after them (0 = off; a kick-in never lasts that long)
+    park_frac: float = 0.5
+    park_r: float = 1.0               # radius of a "spot", m
+    park_band: float = 0.75           # off-pitch band: within this of a touchline (inside) or beyond it ...
+    park_goal_out: float = 0.5        # ... or more than this behind a goal line (keepers stay in)
+    park_slow: float = 1.0            # keep points whose own tracklet moves faster than this, m/s over +-1 s (0 = off)
+    # Bib flips (slot_guards.allowed_teams): a decided tracklet may take the other team's slots when tight,
+    # mutual-best, ReID-consistent hand-overs join it to a confident tracklet of that team.
+    cross_team: bool = True           # False: a decided tracklet only ever takes its own team's slots
+    flip_gap_s: float = 0.3           # tight hand-over: gap at most this ...
+    flip_m: float = 1.0               # ... and at most this far apart
+    cross_pen: float = 0.2            # per-sample penalty for a decided tracklet in a slot of the other team
+    cross_depth: int | None = None    # hand-over steps walked to find the anchor (None: the whole chain)
+    cross_cos: float | None = 0.5     # never walk a hand-over whose known ReID cosine is below this (None: no gate;
+                                      # low because a bib taken off changes the crop a lot)
+    anchor_min_s: float = 1.0         # anchor: a tracklet of the other team at least this long ...
+    anchor_share: float = 0.7         # ... whose weighted A share is >= this (A) or <= 1 - this (B)
+    keeper_x_m: float = 0.0           # never cross-eligible with the median within this of a goal line (or behind
+    keeper_y: tuple[float, float] = (3.0, 17.0)   # it) and y in keeper_y: keepers wear no bib. 0 = behind only;
+                                      # 4 cost A coverage on the 11-03 match, post_check catches the keeper instead
+    # ReID of tracklet ends (slot_guards.side_embedding): mean of the boxes' own embeddings, per camera
+    reid_end_s: float = 3.0           # end embeddings from this much of a tracklet next to the junction
+    reid_min_boxes: int = 3           # at least this many good boxes (>= 40 px, conf >= 0.4) for an embedding
+    reid_veto_cos: float | None = 0.70  # forbid a hand-over in one slot when its same-camera cosine is below this ...
+    reid_veto_gap_s: float = 0.5      # ... and the gap is longer than this ...
+    reid_veto_short_s: float = 2.0    # ... or either side is shorter than this (None cos: no veto)
+    # Spare slot and slot gaps after the solve (_tidy_slots)
+    short_dup_guard: bool = True      # a short tracklet on another slot's points of its team is a second box: not attached
+    dup_min_shared: int = 3           # ... judged on at least this many shared frames
+    rehome: bool = True               # move spare pieces into the regular slot they continue
+    rehome_trim_s: float = 0.4        # ... cutting off at most this much where the piece overlaps the slot
+    rehome_margin: float = 0.1        # ... appearance within this of the team's best regular slot
+    spare_min_s: float = 30.0         # empty a spare holding less than this per window (0 = keep)
+    refill: bool = True               # put left-out long tracklets into the regular slot gap they fit (ReID-gated)
+    refill_min_s: float = 1.0         # ... only tracklets at least this long
+    refill_trim_s: float = 1.0        # ... cutting off at most this much where they overlap the slot
+    refill_jn: int = 5                # ... junction partner: first reachable of the slot's nearest this many points
+    refill_app_abs: float = 0.2       # ... appearance distance to the slot at most this ...
+    refill_app_margin: float = 0.05   # ... and within this of the best regular slot of the team ...
+    refill_app_link: float = 0.12     # ... a junction counts as strong when the neighbour is this close in ReID
+    short_dups: bool = True           # drop attached shorts that sit on another same-team slot's path
+    short_dup_margin: float = 0.5     # ... and are this much closer to it than to their own slot's path, m
+    spare_runs: bool = True           # cut a spare into tight-hand-over runs, each its own output identity
+    spare_run_min_s: float = 5.0      # ... dropping runs shorter than this ...
+    spare_band_frac: float = 0.3      # ... or with this share of points in the off-pitch band (park_band, park_goal_out)
+    # Match-level ReID checks on the chained identities (assign_identities_windowed, slot_guards.post_checks)
+    post_check: bool = True           # remove wrong-team pieces that ReID gives to another identity
+    post_rounds: int = 2              # repeat each post step up to this many times while it changes something
+    post_min_pts: int = 2000          # only identities with this many points are candidates (prototypes)
+    post_margin: float = 0.03         # ReID cosine margin of the winning identity over its own / the runner-up
+    post_cos: float = 0.70            # move / fill: cosine to the winning identity at least this
+    post_move: bool = True            # move runs of pieces that ReID gives to an identity that is free there
+    post_move_min_s: float = 1.0      # ... pieces at least this long
+    post_fill: bool = True            # insert unused input tracklets that ReID clearly places into a free identity
+    post_fill_min_s: float = 1.0      # ... at least this long ...
+    post_fill_onpitch: float = 0.7    # ... with this share of points inside the touchline band ...
+    post_fill_dup_m: float = 1.0      # ... and not on another identity's points (> 20 % of frames within this)
+    post_fill_trim: bool = True       # ... when that identity is busy inside the tracklet's span, fill the tracklet's
+                                      # longest stretch in one of its gaps instead (re-ranked by ReID, same gates)
+    post_fill_v: float = 5.0          # move / fill junctions: at most 1 m + this m/s * dt (and 10 m within 10 s)
+    post_stoppage_s: tuple[float, float] | None = None   # (start, end) grid seconds (k / rate) of a stoppage whose
+                                      # pieces take prototypes from the clean minute around it; clip-specific, None = none
 
 
 @dataclass
@@ -125,6 +208,13 @@ class ClosedStats:
     is_spare: list = field(default_factory=list)
     junctions: list = field(default_factory=list)  # (output index, last frame, first frame) of in-slot hand-overs
     output_team: list = field(default_factory=list)   # 'A' / 'B' per output track (its slot's team)
+    parked_points: int = 0            # points dropped as parked off the pitch
+    cross_eligible: int = 0           # decided tracklets that may also take the other team's slots
+    veto_pairs: int = 0               # ReID-veto exclusion rows (pairs)
+    short_dups: int = 0               # short tracklets / pieces dropped as second boxes of a slot's player
+    rehomed: int = 0                  # spare pieces moved into a regular slot
+    refilled: int = 0                 # left-out long tracklets put into a regular slot
+    spare_dropped: int = 0            # spare runs dropped (short or off the pitch) or spares pruned
 
 
 @dataclass
@@ -134,6 +224,7 @@ class _Tl:
     ks: np.ndarray
     team: str
     emb: dict | None
+    allowed: set[str] | None = None   # teams whose slots it may take (set by _assign; None: by its team)
 
     @property
     def start(self) -> int:
@@ -337,14 +428,26 @@ def _cap(team: str, P: ClosedParams) -> int:
 
 def _build_static(tls: list[_Tl], slot_team: list[str], P: ClosedParams, ctx: _Ctx,
                   exclusive: list[tuple[int, int]] = ()):
-    """Everything that does not depend on the prototypes: variables, constraint rows, link rewards."""
+    """Everything that does not depend on the prototypes: variables, constraint rows, link rewards. Sets each
+    tracklet's `allowed` teams (its own; both for 'U' and for bib flips, slot_guards.allowed_teams). Returns (var,
+    zvar, link_r, A, ub, (unreachable pairs, rough pairs, ReID-veto pairs, cross-eligible tracklets))."""
     from scipy import sparse
     rate = ctx.rate
     S = len(slot_team)
+    ecache: dict = {}                                               # end embeddings, shared by both ReID uses
+    n_cross = 0
+    if not P.use_team:
+        allowed = [{"A", "B"} for _ in tls]
+    elif P.cross_team:
+        allowed, n_cross = allowed_teams(tls, ctx, P, ecache)
+    else:
+        allowed = [{"A", "B"} if tl.team not in TEAMS else {tl.team} for tl in tls]
+    for tl, al in zip(tls, allowed):
+        tl.allowed = al
     var: dict[tuple[int, int], int] = {}
     for t, tl in enumerate(tls):
         for s, st in enumerate(slot_team):
-            if not P.use_team or tl.team == "U" or tl.team == st:
+            if not P.use_team or st in allowed[t]:
                 var[(t, s)] = len(var)
     rows, cols, vals, ub = [], [], [], []
 
@@ -352,6 +455,11 @@ def _build_static(tls: list[_Tl], slot_team: list[str], P: ClosedParams, ctx: _C
         r = len(ub)
         rows.extend([r] * len(entries)); cols.extend(entries); ub.append(bound)
         vals.extend(coef if coef is not None else [1.0] * len(entries))
+
+    def exclude(a: int, b: int) -> None:                            # never both in one slot
+        for s in range(S):
+            if (a, s) in var and (b, s) in var:
+                row([var[(a, s)], var[(b, s)]], 1)
 
     for t in range(len(tls)):                                       # one slot per tracklet
         e = [var[(t, s)] for s in range(S) if (t, s) in var]
@@ -378,20 +486,22 @@ def _build_static(tls: list[_Tl], slot_team: list[str], P: ClosedParams, ctx: _C
     horizon = int(np.ceil((np.hypot(ctx.court.length, ctx.court.width) + P.slack) / P.vmax * rate)) + 1
     order = sorted(range(len(tls)), key=lambda t: tls[t].start)
     starts = np.array([tls[t].start for t in order])
-    n_unreach = n_rough = 0
+    n_unreach = n_rough = n_veto = 0
     links: list[tuple[int, int, float]] = []
     for a in range(len(tls)):
         A = tls[a]
         lo, hi = np.searchsorted(starts, A.end + 1), np.searchsorted(starts, A.end + horizon + 1)
         for b in (order[q] for q in range(lo, hi)):
             B = tls[b]
-            if P.use_team and "U" not in (A.team, B.team) and A.team != B.team:
+            if P.use_team and not (allowed[a] & allowed[b]):       # no slot can hold both
                 continue
             if not ctx.reach(_end_point(A, True), _end_point(B, False), P):
                 n_unreach += 1
-                for s in range(S):
-                    if (a, s) in var and (b, s) in var:
-                        row([var[(a, s)], var[(b, s)]], 1)
+                exclude(a, b)
+                continue
+            if reid_veto(A, B, ctx.cams, P, rate, ecache):         # two different people by ReID
+                n_veto += 1
+                exclude(a, b)
                 continue
             gap = B.start - A.end
             if gap > P.link_gap_s * rate:
@@ -399,9 +509,7 @@ def _build_static(tls: list[_Tl], slot_team: list[str], P: ClosedParams, ctx: _C
             q = _handover_q(A, B, ctx, P)
             if P.cv_gate and q > P.cv_gate ** 2:                    # rough hand-over: never inside one slot
                 n_rough += 1
-                for s in range(S):
-                    if (a, s) in var and (b, s) in var:
-                        row([var[(a, s)], var[(b, s)]], 1)
+                exclude(a, b)
                 continue
             if P.link_w > 0:
                 r = P.link_w * np.exp(-0.5 * q)
@@ -430,10 +538,14 @@ def _build_static(tls: list[_Tl], slot_team: list[str], P: ClosedParams, ctx: _C
     for (a, b, s), z in zvar.items():
         link_r[z - nx] = rmap[(a, b)]
     A_mat = sparse.csr_matrix((vals, (rows, cols)), shape=(len(ub), nx + len(zvar)))
-    return var, zvar, link_r, A_mat, np.array(ub, float), (n_unreach, n_rough)
+    return var, zvar, link_r, A_mat, np.array(ub, float), (n_unreach, n_rough, n_veto, n_cross)
 
 
-def _costs(tls: list[_Tl], var: dict, is_spare: list[bool], protos: list[dict | None], P: ClosedParams) -> np.ndarray:
+def _costs(tls: list[_Tl], var: dict, is_spare: list[bool], protos: list[dict | None], P: ClosedParams,
+           slot_team: list[str] | None = None) -> np.ndarray:
+    """Per-variable cost: len * (appearance - coverage + penalties). A decided tracklet in a slot of the other team
+    (a bib flip, see slot_guards.allowed_teams) pays cross_pen per sample, so it goes there only when its own team
+    cannot hold it and the motion links or the appearance say it belongs."""
     c = np.zeros(len(var))
     for (t, s), j in var.items():
         tl = tls[t]
@@ -442,6 +554,8 @@ def _costs(tls: list[_Tl], var: dict, is_spare: list[bool], protos: list[dict | 
         else:
             d = app_distance(tl.emb, protos[s])
         pen = (P.u_pen if tl.team == "U" and P.use_team else 0.0) + (P.spare_pen if is_spare[s] else 0.0)
+        if P.use_team and slot_team is not None and tl.team in TEAMS and slot_team[s] != tl.team:
+            pen += P.cross_pen
         c[j] = len(tl) * (P.app_w * (d - P.d_none) + P.d_none - P.coverage + pen)
     return c
 
@@ -459,7 +573,8 @@ def _assign(tls: list[_Tl], ctx: _Ctx, P: ClosedParams, st: ClosedStats,
     st.slot_team, st.is_spare = slot_team, is_spare
     if not tls:
         return {}
-    var, zvar, link_r, A_mat, ub, (n_unreach, n_rough) = _build_static(tls, slot_team, P, ctx, exclusive)
+    var, zvar, link_r, A_mat, ub, (n_unreach, n_rough, st.veto_pairs, st.cross_eligible) = \
+        _build_static(tls, slot_team, P, ctx, exclusive)
     st.n_vars, st.n_rows = A_mat.shape[1], A_mat.shape[0]
     # seeds: 5 coexisting same-team tracklets per team
     protos: list[dict | None] = [None] * len(slot_team)
@@ -473,7 +588,7 @@ def _assign(tls: list[_Tl], ctx: _Ctx, P: ClosedParams, st: ClosedStats,
             pins[i] = base + q
     assignment: dict[int, int] = {}
     for _ in range(P.rounds):
-        c = np.concatenate([_costs(tls, var, is_spare, protos, P), -link_r])
+        c = np.concatenate([_costs(tls, var, is_spare, protos, P, slot_team), -link_r])
         lb = np.zeros(len(c))
         if P.pin_seeds:
             for i, s in pins.items():
@@ -522,10 +637,11 @@ def _active(tr: Track, ctx: _Ctx, max_gap: int) -> np.ndarray:
 
 
 def _attach_short(slots: list[Track], owner: list[dict[int, int]], slot_team: list[str], shorts: list[_Tl],
-                  ctx: _Ctx, P: ClosedParams) -> int:
+                  ctx: _Ctx, P: ClosedParams, skip: set[int] = frozenset()) -> int:
     """Give each short tracklet (longest first) to the team-compatible slot it fits best: no shared frame, reachable
     from the slot's previous point and to its next one, at least one side within attach_gap_s; the score is the
-    larger junction distance in excess of a 1 m + 4 m/s * dt allowance. Unfit ones are left out."""
+    larger junction distance in excess of a 1 m + 4 m/s * dt allowance. Unfit ones, and those in `skip`, are left
+    out. owner gets -1 - (index in shorts) for the attached frames."""
     rate = ctx.rate
     keys = [np.array(sorted(s), int) for s in slots]
     max_gap = int(P.fill_gap_s * rate)
@@ -535,6 +651,8 @@ def _attach_short(slots: list[Track], owner: list[dict[int, int]], slot_team: li
         busy[tm] += a
     n = 0
     for q, tl in sorted(enumerate(shorts), key=lambda x: -len(x[1])):
+        if q in skip:
+            continue
         best, best_score = None, np.inf
         for s, tr in enumerate(slots):
             if P.use_team and tl.team != "U" and slot_team[s] != tl.team:
@@ -575,6 +693,413 @@ def _attach_short(slots: list[Track], owner: list[dict[int, int]], slot_team: li
             owner[best].update({k: -1 - q for k in tl.tr})
             keys[best] = np.array(sorted(slots[best]), int)
             n += 1
+    return n
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# After the solve: spare slot and slot gaps
+# ---------------------------------------------------------------------------------------------------------------
+#
+# The spare slot of each team (meant for a substitute) is where the MILP puts whatever cannot join its own player's
+# slot: a piece behind a noisy hand-over (CV gate), a piece overlapping the slot's next tracklet by a few frames (two
+# source tracks of one person handing over), a second box of a player already in his slot. Left alone, a spare
+# becomes one output identity that jumps between people, and a left-out tracklet leaves a slot gap that gap filling
+# then draws towards a nearby player's second box.
+
+def _is_dup(tr: Track, slots: list[Track], slot_team: list[str], team: str, skip, P: ClosedParams) -> bool:
+    """tr sits on the points of another slot of its team (median distance < dup_m, >= dup_inside of the shared
+    frames within 1.5 m, sharing >= half of its frames and >= dup_min_shared): a second box of a player already
+    there."""
+    n = len(tr)
+    for s, other in enumerate(slots):
+        if s in skip or not other or (team != "U" and slot_team[s] != team):
+            continue
+        d = np.array([np.linalg.norm(tr[k].xy - other[k].xy) for k in tr if k in other])
+        if len(d) >= max(P.dup_min_shared, 0.5 * n) and np.median(d) < P.dup_m and (d < 1.5).mean() >= P.dup_inside:
+            return True
+    return False
+
+
+def _tight(d: float, dt_frames: float, rate: float) -> bool:
+    """A junction distance one person covers easily: 1 m + 4 m/s * dt (the _attach_short allowance)."""
+    return d <= 1.0 + 4.0 * dt_frames / rate
+
+
+def _pos(keys: np.ndarray, tr: Track, k: int, max_gap: int) -> np.ndarray | None:
+    """Position of slot track tr (sorted frames `keys`) at frame k: its point, or the linear interpolation over a gap
+    of at most max_gap frames, else None."""
+    if k in tr:
+        return tr[k].xy
+    i = np.searchsorted(keys, k)
+    if i == 0 or i >= len(keys):
+        return None
+    a, b = int(keys[i - 1]), int(keys[i])
+    if b - a > max_gap:
+        return None
+    f = (k - a) / (b - a)
+    return (1 - f) * tr[a].xy + f * tr[b].xy
+
+
+def _median_dist_to(pts: dict[int, np.ndarray], keys: np.ndarray, other: Track, max_gap: int):
+    """(median distance of the points pts {frame: xy} to track `other` at the same frames, frames compared)."""
+    d = []
+    for k, xy in pts.items():
+        p = _pos(keys, other, k, max_gap)
+        if p is not None:
+            d.append(float(np.linalg.norm(xy - p)))
+    return (float(np.median(d)), len(d)) if d else (None, 0)
+
+
+def _team_ok(tl: _Tl, slot_tm: str, P: ClosedParams) -> bool:
+    if not P.use_team or slot_tm == "*":
+        return True
+    allowed = tl.allowed or ({"A", "B"} if tl.team == "U" else {tl.team})
+    return slot_tm in allowed
+
+
+def _fit(T: _Tl, keys: np.ndarray, slot_tr: Track, ctx: _Ctx, P: ClosedParams, trim: int):
+    """(score, first, last frame kept) of piece T continuing a slot with frames `keys`, or None: the slot has points
+    only within `trim` frames of T's ends (cut off T), every junction is reachable, and at least one junction is
+    within attach_gap_s and tight (score: its distance in excess of the _tight allowance, <= 0)."""
+    lo, hi = T.start, T.end
+    inside = keys[(keys >= lo) & (keys <= hi)]
+    if len(inside):
+        head, tail = inside[inside < lo + trim], inside[inside > hi - trim]
+        if len(head) + len(tail) != len(inside):
+            return None                                             # the slot has points in the middle of T
+        if len(head):
+            lo = int(head.max()) + 1
+        if len(tail):
+            hi = int(tail.min()) - 1
+        sel = T.ks[(T.ks >= lo) & (T.ks <= hi)]
+        if len(sel) < max(3, len(T.ks) // 2):
+            return None
+        lo, hi = int(sel[0]), int(sel[-1])
+    rate = ctx.rate
+    i = np.searchsorted(keys, lo)
+    prev = int(keys[i - 1]) if i > 0 else None
+    j = np.searchsorted(keys, hi, side="right")
+    nxt = int(keys[j]) if j < len(keys) else None
+    gaps = [lo - prev if prev is not None else np.inf, nxt - hi if nxt is not None else np.inf]
+    if min(gaps) > P.attach_gap_s * rate:
+        return None
+    near = []
+    for side, other in ((0, prev), (1, nxt)):
+        if other is None:
+            continue
+        a, b = ({other: slot_tr[other]}, {lo: T.tr[lo]}) if side == 0 else ({hi: T.tr[hi]}, {other: slot_tr[other]})
+        if not ctx.reach(a, b, P):
+            return None
+        if gaps[side] <= P.attach_gap_s * rate:
+            pa, pb = next(iter(a.values())).xy, next(iter(b.values())).xy
+            near.append(float(np.linalg.norm(pb - pa)) - (1.0 + 4.0 * gaps[side] / rate))
+    if min(near) > 0.0:
+        return None
+    return min(near), lo, hi
+
+
+def _rehome_pass(sp: int, slots: list[Track], owner: list[dict[int, int]], slot_team: list[str], regular: list[int],
+                 protos: dict, keys: dict, tls: list[_Tl], ctx: _Ctx, P: ClosedParams, st: ClosedStats) -> bool:
+    """One pass over the pieces (source tracklets) of spare slot sp, longest first: a piece that duplicates another
+    slot's player is dropped; one that continues a regular slot of its team (_fit; appearance within rehome_margin of
+    the team's best regular slot) moves there, frames cut off by the trim are dropped. True if anything moved."""
+    moved = False
+    pieces: dict[int, list[int]] = {}
+    for k, o in owner[sp].items():
+        pieces.setdefault(o, []).append(k)
+    team = slot_team[sp]
+    trim = int(round(P.rehome_trim_s * ctx.rate))
+    for o, ks in sorted(pieces.items(), key=lambda x: -len(x[1])):
+        emb = tls[o].emb if 0 <= o < len(tls) else None
+        tr = {k: slots[sp][k] for k in ks}
+        T = _Tl(tr, np.array(sorted(tr), int), team, emb)
+        if _is_dup(T.tr, slots, slot_team, team, (sp,), P):
+            for k in ks:
+                slots[sp].pop(k)
+                owner[sp].pop(k)
+            st.short_dups += 1
+            continue
+        cands = [r for r in regular if slot_team[r] == team or team == "*"]
+        ds = {r: app_distance(emb, protos[r]) if emb is not None and protos[r] is not None else None for r in cands}
+        known = [d for d in ds.values() if d is not None]
+        dmin = min(known) if known else None
+        best = None
+        for r in cands:
+            if dmin is not None and ds[r] is not None and ds[r] > dmin + P.rehome_margin:
+                continue
+            f = _fit(T, keys[r], slots[r], ctx, P, trim)
+            if f is not None and (best is None or f[0] < best[1][0]):
+                best = (r, f)
+        if best is None:
+            continue
+        r, (_, lo, hi) = best
+        for k in ks:
+            p = slots[sp].pop(k)
+            owner[sp].pop(k)
+            if lo <= k <= hi:
+                slots[r][k] = p
+                owner[r][k] = o
+        keys[r] = np.array(sorted(slots[r]), int)
+        st.rehomed += 1
+        moved = True
+    return moved
+
+
+def _refill(slots: list[Track], owner: list[dict[int, int]], slot_team: list[str], regular: list[int],
+            tls: list[_Tl], ctx: _Ctx, P: ClosedParams, st: ClosedStats) -> None:
+    """Left-out long tracklets (no slot; longest first) go into the regular slot gap they fit: the slot's long points
+    overlap them only within refill_trim_s of their ends (cut off), every junction is reachable (the junction partner
+    is the first reachable of the slot's refill_jn nearest long points on that side: the nearest can be a 1-2 frame
+    source-tracker switch onto a neighbour), ReID fits (<= refill_app_abs to the slot and within refill_app_margin of
+    the team's best regular slot; without crops both junctions tight), at least one junction is tight or ReID-strong
+    (<= refill_app_link to the neighbouring tracklet), the team cap holds and the piece duplicates no slot. The
+    slot's attached shorts inside the span are replaced. Why: two source tracks of one person overlapping by a few
+    frames share an overlap clique, the MILP keeps only one, and the slot's gap was then filled with second boxes of
+    a nearby player (a ghost duplicate)."""
+    rate = ctx.rate
+    used = {o for ow in owner for o in ow.values() if o >= 0}
+    cand = [t for t in range(len(tls)) if t not in used and len(tls[t]) >= P.refill_min_s * rate]
+    if not cand:
+        return
+    max_gap = int(P.fill_gap_s * rate)
+    trim = int(round(P.refill_trim_s * rate))
+    protos = {r: _proto([tls[o] for o in set(owner[r].values()) if o >= 0], P.proto_medoids) for r in regular}
+    for t in sorted(cand, key=lambda t: -len(tls[t])):
+        T = tls[t]
+        best = None
+        dists = {r: app_distance(T.emb, protos[r]) for r in regular
+                 if T.emb is not None and protos[r] is not None and _team_ok(T, slot_team[r], P)}
+        for r in regular:
+            if not _team_ok(T, slot_team[r], P):
+                continue
+            longk = np.array(sorted(k for k, o in owner[r].items() if o >= 0), int)
+            inside = longk[(longk >= T.start) & (longk <= T.end)]
+            lo, hi = T.start, T.end
+            if len(inside):
+                head = inside[inside <= T.start + trim]
+                tail = inside[inside >= T.end - trim]
+                if len(np.union1d(head, tail)) != len(inside):
+                    continue                                        # the slot's own long points in the middle of T
+                if len(head):
+                    lo = int(head.max()) + 1
+                if len(tail):
+                    hi = int(tail.min()) - 1
+            ks = T.ks[(T.ks >= lo) & (T.ks <= hi)]
+            if len(ks) < max(3, len(T.ks) // 2):
+                continue
+            lo, hi = int(ks[0]), int(ks[-1])
+            i = np.searchsorted(longk, lo)
+            j = np.searchsorted(longk, hi, side="right")
+            befores = [int(x) for x in longk[max(0, i - P.refill_jn):i][::-1]]
+            afters = [int(x) for x in longk[j:j + P.refill_jn]]
+            if not befores and not afters:
+                continue
+            ok, tight, strong, score = True, 0, False, 0.0
+            for side, opts in ((0, befores), (1, afters)):
+                if not opts:
+                    continue
+                other = None
+                for o_k in opts:
+                    a, b = ({o_k: slots[r][o_k]}, {lo: T.tr[lo]}) if side == 0 else ({hi: T.tr[hi]}, {o_k: slots[r][o_k]})
+                    if ctx.reach(a, b, P):
+                        other = o_k
+                        break
+                if other is None:
+                    ok = False
+                    break
+                gap = (lo - other) if side == 0 else (other - hi)
+                d = float(np.linalg.norm(next(iter(a.values())).xy - next(iter(b.values())).xy))
+                if gap <= P.attach_gap_s * rate and _tight(d, gap, rate):
+                    tight += 1
+                o_tl = owner[r][other]
+                if T.emb is not None and 0 <= o_tl < len(tls) and tls[o_tl].emb is not None and \
+                        gap <= P.attach_gap_s * rate and app_distance(T.emb, tls[o_tl].emb) <= P.refill_app_link:
+                    strong = True
+                score = max(score, d - (1.0 + 4.0 * gap / rate))
+            if not ok:
+                continue
+            if T.emb is not None and r in dists:
+                if dists[r] > P.refill_app_abs or dists[r] > min(dists.values()) + P.refill_app_margin:
+                    continue
+                if not (tight or strong):
+                    continue
+            elif tight < bool(befores) + bool(afters):
+                continue
+            piece = {int(k): T.tr[int(k)] for k in ks}
+            cnt = np.zeros(hi - lo + 1, int)                        # team cap: the team's other active slots
+            for q in range(len(slots)):
+                if q == r or slot_team[q] != slot_team[r] or not slots[q]:
+                    continue
+                kq = np.array(sorted(slots[q]), int)
+                cnt += np.array([_pos(kq, slots[q], k, max_gap) is not None for k in range(lo, hi + 1)], int)
+            if cnt.max(initial=0) >= _cap(slot_team[r], P):
+                continue
+            dup = False
+            for q in range(len(slots)):
+                if q == r or not slots[q]:
+                    continue
+                kq = np.array(sorted(slots[q]), int)
+                m, n = _median_dist_to({k: p.xy for k, p in piece.items()}, kq, slots[q], 0)
+                if m is not None and n >= max(3, 0.5 * len(piece)) and m < P.dup_m:
+                    dup = True
+                    break
+            if dup:
+                continue
+            if best is None or score < best[1]:
+                best = (r, score, lo, hi, piece)
+        if best is None:
+            continue
+        r, _, lo, hi, piece = best
+        for k in [k for k, o in owner[r].items() if lo <= k <= hi and o < 0]:
+            slots[r].pop(k)
+            owner[r].pop(k)
+        for k, p in piece.items():
+            slots[r][k] = p
+            owner[r][k] = t
+        st.refilled += 1
+
+
+def _short_dups(slots: list[Track], owner: list[dict[int, int]], slot_team: list[str], ctx: _Ctx, P: ClosedParams,
+                st: ClosedStats) -> None:
+    """Remove attached shorts that are second boxes of another slot's player: median distance to that slot (its
+    point or its interpolation over a gap <= fill_gap_s) < dup_m over at least half of the short's frames, and
+    short_dup_margin closer than to its own slot's path (linear between its long points). The duplicate guard before
+    attaching needs >= dup_min_shared shared frames, so 1-2 frame shorts pass it."""
+    max_gap = int(P.fill_gap_s * ctx.rate)
+    keys = [np.array(sorted(s), int) for s in slots]
+    drop = []
+    for s in range(len(slots)):
+        pieces: dict[int, list[int]] = {}
+        for k, o in owner[s].items():
+            if o < 0:
+                pieces.setdefault(o, []).append(k)
+        if not pieces:
+            continue
+        longk = np.array(sorted(k for k, o in owner[s].items() if o >= 0), int)
+        for o, ks in pieces.items():
+            pts = {k: slots[s][k].xy for k in ks}
+            d_own = []
+            for k, xy in pts.items():
+                i = np.searchsorted(longk, k)
+                if 0 < i < len(longk):
+                    a, b = int(longk[i - 1]), int(longk[i])
+                    f = (k - a) / (b - a)
+                    d_own.append(float(np.linalg.norm(xy - ((1 - f) * slots[s][a].xy + f * slots[s][b].xy))))
+            d_own = float(np.median(d_own)) if d_own else np.inf
+            for q in range(len(slots)):
+                if q == s or not slots[q] or slot_team[q] != slot_team[s]:
+                    continue
+                d = [float(np.linalg.norm(xy - p)) for k, xy in pts.items()
+                     if (p := _pos(keys[q], slots[q], k, max_gap)) is not None]
+                if len(d) >= 0.5 * len(pts) and np.median(d) < P.dup_m and np.median(d) + P.short_dup_margin < d_own:
+                    drop.append((s, o, ks))
+                    break
+    for s, o, ks in drop:
+        for k in ks:
+            if owner[s].get(k) == o:
+                slots[s].pop(k)
+                owner[s].pop(k)
+        st.short_dups += 1
+
+
+def _spare_runs(slots: list[Track], owner: list[dict[int, int]], slot_team: list[str], is_spare: list[bool],
+                ctx: _Ctx, P: ClosedParams, st: ClosedStats) -> None:
+    """Cut every spare slot into runs of pieces joined by tight hand-overs (gap <= attach_gap_s, _tight); pieces that
+    duplicate another slot (median < dup_m) are dropped first. A run shorter than spare_run_min_s or with >=
+    spare_band_frac of its points in the off-pitch band is dropped (a walker behind the touchline, a second box);
+    every further kept run becomes a slot of its own (appended to slots / owner / slot_team / is_spare), so a spare
+    never shows one identity jumping between people. A substitute on the pitch for >= spare_run_min_s keeps one."""
+    rate = ctx.rate
+    for sp in [q for q in range(len(slots)) if is_spare[q] and slots[q]]:
+        pieces: dict[int, list[int]] = {}
+        for k, o in owner[sp].items():
+            pieces.setdefault(o, []).append(k)
+        others = [q for q in range(len(slots)) if q != sp and slots[q]]
+        okeys = {q: np.array(sorted(slots[q]), int) for q in others}
+        kept = []
+        for o, ks in pieces.items():
+            ks = sorted(ks)
+            pts = {k: slots[sp][k].xy for k in ks}
+            dup = False
+            for q in others:
+                m, n = _median_dist_to(pts, okeys[q], slots[q], 0)
+                if m is not None and n >= 0.5 * len(ks) and m < P.dup_m:
+                    dup = True
+                    break
+            if dup:
+                st.short_dups += 1
+                continue
+            kept.append((ks[0], ks[-1], o, ks))
+        kept.sort()
+        runs: list[list[tuple]] = []
+        for a, b, o, ks in kept:
+            if runs:
+                last = runs[-1][-1][3][-1]
+                gap = ks[0] - last
+                if 0 < gap <= P.attach_gap_s * rate and \
+                        _tight(float(np.linalg.norm(slots[sp][ks[0]].xy - slots[sp][last].xy)), gap, rate):
+                    runs[-1].append((a, b, o, ks))
+                    continue
+            runs.append([(a, b, o, ks)])
+        new_tr = dict(slots[sp])
+        new_ow = dict(owner[sp])
+        slots[sp].clear()
+        owner[sp].clear()
+        first = True
+        for run in runs:
+            ks = [k for _, _, _, kk in run for k in kk]
+            dur = (run[-1][1] - run[0][0] + 1) / rate
+            band = float(off_pitch_band(np.stack([new_tr[k].xy for k in ks]), ctx.court, P.park_band,
+                                        P.park_goal_out).mean())
+            if dur < P.spare_run_min_s or band >= P.spare_band_frac:
+                st.spare_dropped += 1
+                continue
+            if first:
+                tgt, first = sp, False
+            else:
+                slots.append({})
+                owner.append({})
+                slot_team.append(slot_team[sp])
+                is_spare.append(True)
+                tgt = len(slots) - 1
+            for k in ks:
+                slots[tgt][k] = new_tr[k]
+                owner[tgt][k] = new_ow[k]
+
+
+def _tidy_slots(slots: list[Track], owner: list[dict[int, int]], slot_team: list[str], is_spare: list[bool],
+                long_: list[_Tl], shorts: list[_Tl], ctx: _Ctx, P: ClosedParams, st: ClosedStats) -> int:
+    """Everything between the MILP and gap filling, in order: short tracklets attached (_attach_short, without the
+    ones short_dup_guard finds to be second boxes); spare pieces re-homed into the regular slot they continue,
+    repeated until nothing moves (a chain of short pieces is taken over one by one from the end that touches the
+    slot); spares under spare_min_s emptied; left-out long tracklets refilled (_refill); attached short duplicates
+    removed (_short_dups); spares cut into runs (_spare_runs, which may append slots). Returns shorts attached."""
+    skip = set()
+    if P.short_dup_guard:
+        skip = {q for q, tl in enumerate(shorts) if _is_dup(tl.tr, slots, slot_team, tl.team, (), P)}
+        st.short_dups += len(skip)
+    n = _attach_short(slots, owner, slot_team, shorts, ctx, P, skip)
+    regular = [s for s in range(len(slots)) if not is_spare[s]]
+    if P.rehome:
+        protos = {r: _proto([long_[o] for o in set(owner[r].values()) if 0 <= o < len(long_)], P.proto_medoids)
+                  for r in regular}
+        keys = {r: np.array(sorted(slots[r]), int) for r in regular}
+        for sp in range(len(slots)):
+            while is_spare[sp] and slots[sp] and _rehome_pass(sp, slots, owner, slot_team, regular, protos, keys,
+                                                               long_, ctx, P, st):
+                pass
+    if P.spare_min_s > 0:
+        for sp in range(len(slots)):
+            if is_spare[sp] and slots[sp] and len(slots[sp]) < P.spare_min_s * ctx.rate:
+                slots[sp].clear()
+                owner[sp].clear()
+                st.spare_dropped += 1
+    if P.refill:
+        _refill(slots, owner, slot_team, regular, long_, ctx, P, st)
+    if P.short_dups:
+        _short_dups(slots, owner, slot_team, ctx, P, st)
+    if P.spare_runs:
+        _spare_runs(slots, owner, slot_team, is_spare, ctx, P, st)
     return n
 
 
@@ -646,6 +1171,8 @@ def assign_identities(tracklets: list[Track], cams: dict[str, CamBoxes], rate: f
     st = stats if stats is not None else ClosedStats()
     court = court or Court()
     T = [t for t in tracklets if t]
+    # people parked off the pitch never compete for a slot (slot_guards.drop_parked)
+    T, st.parked_points = drop_parked(T, P, court, float(rate))
     if not T:
         return []
     lo = min(min(t) for t in T)
@@ -688,7 +1215,7 @@ def assign_identities(tracklets: list[Track], cams: dict[str, CamBoxes], rate: f
         if sp:
             st.spare_samples[s] = sum(len(long_[t]) for t, q in assignment.items() if q == s)
             st.spare_tracklets[s] = sum(1 for q in assignment.values() if q == s)
-    st.attached_short = _attach_short(slots, owner, slot_team, short, ctx, P)
+    st.attached_short = _tidy_slots(slots, owner, slot_team, st.is_spare, long_, short, ctx, P, st)
     total = sum(len(tl) for tl in tls)
     st.assigned_samples_share = round(sum(len(s) for s in slots) / max(total, 1), 4)
     st.exact_5v5_slots = _exact_5v5(slots, slot_team, ctx)
@@ -717,6 +1244,7 @@ class WindowedStats:
     ended: list = field(default_factory=list)         # identities of window w with no continuation
     agreement: list = field(default_factory=list)     # per junction: matched shared boxes / all overlap boxes
     output_team: list = field(default_factory=list)   # 'A' / 'B' per output identity (team of its first slot)
+    post: dict = field(default_factory=dict)          # match-level ReID steps: pieces dropped / moved / filled
 
 
 def _windows(lo: int, hi: int, win: int, step: int) -> list[tuple[int, int]]:
@@ -805,6 +1333,10 @@ def assign_identities_windowed(tracklets: list[Track], cams: dict[str, CamBoxes]
 
     ids, origin = chain_windows(tracklets, rate, solve, window_s, overlap_s, min_boxes, min_agree, st)
     st.output_team = [st.per_window[w].output_team[j] for w, j in origin]
+    if (params.post_check or params.post_move or params.post_fill) and len(st.output_team) == len(ids):
+        # whole-match ReID checks: only here does every identity have enough minutes for a stable prototype
+        ids, st.output_team, st.post = post_checks(ids, st.output_team, tracklets, cams, court or Court(), params,
+                                                   float(rate))
     return ids
 
 
