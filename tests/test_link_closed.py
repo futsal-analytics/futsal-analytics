@@ -31,6 +31,10 @@ HOMES = [(6, 5), (6, 15), (14, 10), (22, 4), (22, 16), (34, 5), (34, 15), (26, 1
 TEAM = ["A"] * 5 + ["B"] * 5
 SUB_AT = 300                               # player 4 (team A) goes off, player 10 comes on in the same area
 N_PEOPLE = 11
+# The substitute plays 28 s of this 60 s scene (8 s of the window he comes on in, in the windowed test):
+# spare_min_s, sized for 360 s windows (a spare holding < 30 s of a window is noise), would empty his spare slot.
+# Scaled to the scene.
+P_SCENE = lc.ClosedParams(spare_min_s=5.0)
 
 
 def box_of(xy) -> tuple[float, float, float, float]:
@@ -86,7 +90,7 @@ def scene(seed: int = 5):
 def solved():
     cams, T, truth = scene()
     st = lc.ClosedStats()
-    out = lc.assign_identities(T, cams, RATE, stats=st)
+    out = lc.assign_identities(T, cams, RATE, P_SCENE, stats=st)
     return cams, T, truth, out, st
 
 
@@ -186,7 +190,7 @@ def test_split_jumps_and_duplicates():
 
 def test_windowed_with_one_window_is_the_single_solve(solved):
     cams, T, truth, out, _ = solved
-    got = lc.assign_identities_windowed(T, cams, RATE, window_s=120.0, overlap_s=30.0)
+    got = lc.assign_identities_windowed(T, cams, RATE, P_SCENE, window_s=120.0, overlap_s=30.0)
     key = lambda tr: [sorted(boxes([t])) for t in tr]
     assert sorted(key(got)) == sorted(key(out))
 
@@ -194,7 +198,7 @@ def test_windowed_with_one_window_is_the_single_solve(solved):
 def test_windowed_chains_windows_into_the_same_identities(solved):
     cams, T, truth, single, _ = solved
     st = lc.WindowedStats()
-    out = lc.assign_identities_windowed(T, cams, RATE, window_s=25.0, overlap_s=10.0, stats=st)
+    out = lc.assign_identities_windowed(T, cams, RATE, P_SCENE, window_s=25.0, overlap_s=10.0, stats=st)
     assert st.windows == [(0, 249), (150, 399), (300, 549), (450, 599)]
     assert st.cuts == [200, 350, 500]
     used = boxes(out)

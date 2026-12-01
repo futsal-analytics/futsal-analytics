@@ -28,6 +28,12 @@ def _csv(path, cal, cut, rows):
     return str(path)
 
 
+def _runs(rows, frames=10, rate=10.0):
+    """each row repeated as a 1 s run on the grid: the ball choice (ball_choice.py) does not show a lone one-frame blip
+    minutes away from anything else."""
+    return [(t + i / rate, status, xy) for t, status, xy in rows for i in range(frames if status != "missing" else 1)]
+
+
 def test_ball_lands_on_the_players_grid_and_pitch_frame(tmp_path):
     """CSVs made on the copies (HOGEUN's clock), players run on the originals from 125 s at 10 Hz: a detection comes
     back at its pitch point on grid frame round((t + cut - start) * rate); off-court points stay; HOGEUN's unresolved
@@ -35,11 +41,11 @@ def test_ball_lands_on_the_players_grid_and_pitch_frame(tmp_path):
     detected, the nearer camera wins (never their mean)."""
     start, rate, n = 125.0, 10.0, 31850
     tl = {c: nearfar.team_timeline(c, TEAM, CUT[c]) for c in (1, 2)}          # the players' timelines
-    csvs = {"cam1": _csv(tmp_path / "c1.csv", tl[1], CUT[1], [
+    csvs = {"cam1": _csv(tmp_path / "c1.csv", tl[1], CUT[1], _runs([
                 (600.0, "detected", (30.0, 10.0)), (900.0, "detected", (-1.0, 5.0)), (15.0, "detected", (25.0, 10.0)),
-                (1200.0, "predicted", (12.0, 6.0)), (1300.0, "missing", None)]),
-            "cam2": _csv(tmp_path / "c2.csv", tl[2], CUT[2], [(600.0, "detected", (30.0, 10.0)),
-                                                              (1200.0, "detected", (12.0, 6.0))])}
+                (1200.0, "predicted", (12.0, 6.0)), (1300.0, "missing", None)])),
+            "cam2": _csv(tmp_path / "c2.csv", tl[2], CUT[2], _runs([(600.0, "detected", (30.0, 10.0)),
+                                                                    (1200.0, "detected", (12.0, 6.0))]))}
     videos = {"cam1": "20261008_170919.mp4", "cam2": "20261008_171122.mp4"}
     copies = {"cam1": "20261008_170919_sync.mp4", "cam2": "20261008_171122_sync.mp4"}
     offsets = {"cam1": (0.0, 0.0), "cam2": (CUT[1] - CUT[2], 0.0)}
@@ -48,7 +54,7 @@ def test_ball_lands_on_the_players_grid_and_pitch_frame(tmp_path):
     assert np.allclose(xy[k(600.0)], (30.0, 10.0), atol=0.02) and cam[k(600.0)] == 2     # x = 30: cam2's near half
     assert np.allclose(xy[k(900.0)], (-1.0, 5.0), atol=0.02) and cam[k(900.0)] == 1      # behind the goal line: kept
     assert np.allclose(xy[k(1200.0)], (12.0, 6.0), atol=0.02) and cam[k(1200.0)] == 2    # cam2 detected, cam1 predicted
-    assert np.isfinite(xy).all(1).sum() == 3 and (cam > 0).sum() == 3                    # 15 s: HOGEUN found no court
+    assert np.isfinite(xy).all(1).sum() == 30 and (cam > 0).sum() == 30                  # 15 s: HOGEUN found no court
     assert rec["cameras"]["cam1"]["clock_shift_s"] == pytest.approx(CUT[1])
     assert rec["both_detected_median_m"] < 0.05
     with pytest.raises(ValueError):                    # cam2's copy given for cam1: the ball would move by the cut
