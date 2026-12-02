@@ -24,8 +24,8 @@ def test_retime_uses_the_frame_ultralytics_read():
 
 def test_his_chain_runs_once_per_video_and_is_re_timed(tmp_path, monkeypatch):
     """Stand-ins for his five scripts (same arguments, same CSV columns) in a stand-in ball_tracking/: detection at
-    1280 and 1920, merge, the static filter for cam2 only, the Kalman track; the track comes back on frame timestamps;
-    a second call reads the cache and runs nothing."""
+    1920, the static filter for cam2 only, the Kalman track (IMGSZ = (1280, 1920): both sizes and the merge); the track
+    comes back on frame timestamps; a second call reads the cache and runs nothing."""
     bt = tmp_path / "ball_tracking"
     bt.mkdir()
     log = tmp_path / "log.txt"
@@ -57,9 +57,8 @@ def test_his_chain_runs_once_per_video_and_is_re_timed(tmp_path, monkeypatch):
     model.write_bytes(b"weights")
     out = ball_run.ball_track_csv(video, "cam2", str(model), str(tmp_path / "out"))
     ran = log.read_text().split("\n")
-    assert [r.split()[0] for r in ran if r] == ["detect_video2.py", "detect_video2.py", "merge_raw.py",
-                                                  "filter_static.py", "track_ball.py"]
-    assert ran[0].split()[3:6] == ["0", "1", "1280"] and ran[1].split()[5] == "1920"
+    assert [r.split()[0] for r in ran if r] == ["detect_video2.py", "filter_static.py", "track_ball.py"]
+    assert ran[0].split()[3:6] == ["0", "1", "1920"]
     with open(out, newline="") as f:
         t = [float(r["t"]) for r in csv.DictReader(f)]
     pts = ball_run.frame_times(video)
@@ -70,6 +69,13 @@ def test_his_chain_runs_once_per_video_and_is_re_timed(tmp_path, monkeypatch):
     (bt / "track_ball.py").write_text((bt / "track_ball.py").read_text() + "\n# tuned\n")
     ball_run.ball_track_csv(video, "cam2", str(model), str(tmp_path / "out"))
     assert "track_ball.py" in log.read_text()                    # his script changed: run again
+    log.write_text("")
+    monkeypatch.setattr(ball_run, "IMGSZ", (1280, 1920))
+    ball_run.ball_track_csv(video, "cam2", str(model), str(tmp_path / "out"))
+    ran = [r.split() for r in log.read_text().splitlines() if r]
+    assert [r[0] for r in ran] == ["detect_video2.py", "detect_video2.py", "merge_raw.py", "filter_static.py",
+                                    "track_ball.py"]                # two sizes: both passes and the merge
+    assert ran[0][5] == "1280" and ran[1][5] == "1920"
 
 
 def test_offsets_come_from_sync_json_for_known_matches(monkeypatch, tmp_path, capsys):
