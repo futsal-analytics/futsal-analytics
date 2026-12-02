@@ -1,9 +1,13 @@
 """Run 차재혁's ball_tracking/ scripts as they are, once per video, for trackview --ball-model.
 
-The chain is his README's: detect_video2.py at imgsz 1280 and 1920 (stride: about 30 frames a second) -> merge_raw.py
--> filter_static.py (cam2 only, as his README says) -> track_ball.py. His scripts take the whole video and write CSVs;
-they stay in <out>/ball_<cam>/ as a cache (the detection takes about 2 hours per match on an RTX 5060), and only the
-final track goes on to pipeline.ball, which puts the ball into tracks.json.
+The chain is his README's, at one input size: detect_video2.py at IMGSZ (stride: about 30 frames a second) ->
+filter_static.py (cam2 only, as his README says) -> track_ball.py. His README runs 1280 and 1920 and joins them with
+merge_raw.py. With the retrained ball model, one 1920 pass does better than the old model's 1280 + 1920 pair on the
+human-checked 11/3 ground truth (2 minutes; final ball within 1 m 99.0 % vs 96.3 %, more than 5 m off 2 vs 6 times),
+so the 1280 pass (about 45 % more detection time) is left out.
+Setting IMGSZ = (1280, 1920) brings the merge back. His scripts take the whole video and write CSVs; they stay in
+<out>/ball_<cam>/ as a cache (one 1920 pass: about 25 minutes per camera for a 59-minute match on an RTX 4080 SUPER),
+and only the final track goes on to pipeline.ball, which puts the ball into tracks.json.
 
 His times are frame index / CAP_PROP_FPS. A phone video with a variable frame rate (11/3 cam1: up to 4.6 s by the
 end) is off by that much, so the track is re-timed with each frame's own timestamp (the clock the players and
@@ -24,6 +28,9 @@ import numpy as np
 from .. import nearfar
 
 BALL_TRACKING = Path(__file__).resolve().parents[3] / "ball_tracking"
+
+
+IMGSZ: tuple[int, ...] = (1920,)   # detect_video2.py input sizes; two sizes are joined with merge_raw.py
 
 
 def stride_for(fps: float) -> int:
@@ -67,18 +74,22 @@ def ball_track_csv(video: str, cam: str, model: str, out_dir: str) -> str:
                                                                     "track_ball.py"))
     want = {"video": nearfar.file_name(video), "video_bytes": os.path.getsize(video), "model": nearfar.file_name(model),
             "model_sha1": hashlib.sha1(Path(model).read_bytes()).hexdigest(),          # a retrained best.pt has the same size
-            "scripts_sha1": hashlib.sha1(scripts).hexdigest(), "stride": stride, "filter_static": cam == "cam2"}
+            "scripts_sha1": hashlib.sha1(scripts).hexdigest(), "stride": stride, "filter_static": cam == "cam2",
+            "imgsz": list(IMGSZ)}
     final, meta_path = folder / "track_pts.csv", folder / "meta.json"
     if final.exists() and meta_path.exists() and json.loads(meta_path.read_text(encoding="utf-8")) == want:
         print(f"  {cam}: 저장된 공 추적 결과 사용 ({final})")
         return str(final)
     raw = {}
-    for imgsz in (1280, 1920):
+    for imgsz in IMGSZ:
         raw[imgsz] = folder / f"raw_{imgsz}.csv"
         print(f"  {cam}: 공 검출 (ball_tracking/detect_video2.py, imgsz {imgsz}, 영상 전체)...", flush=True)
         _run("detect_video2.py", video, str(raw[imgsz]), "0", str(stride), str(imgsz), model)
-    merged = folder / "merged.csv"
-    _run("merge_raw.py", str(raw[1280]), str(raw[1920]), str(merged))
+    if len(IMGSZ) == 1:
+        merged = raw[IMGSZ[0]]
+    else:
+        merged = folder / "merged.csv"
+        _run("merge_raw.py", *(str(raw[i]) for i in IMGSZ), str(merged))
     if want["filter_static"]:
         _run("filter_static.py", str(merged), str(folder / "merged_ns.csv"))
         merged = folder / "merged_ns.csv"
